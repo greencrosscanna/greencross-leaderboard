@@ -517,10 +517,14 @@ function eodGuardCheck_(dryRun) {
     var dayMs   = todayMs - d * 86400000;
     var dateStr = Utilities.formatDate(new Date(dayMs + 12 * 3600000), STORE_TZ, 'yyyy-MM-dd');
 
-    // GX Core shared cache net, keyed by store_id → app slug
+    // GX Core shared cache net, keyed by store_id → app slug.
+    // DELIBERATELY coreSalesDaily_ (the Sheets path), NOT settledSalesRows_, whatever the switch says:
+    // this tripwire's whole job is to watch GX Core's Sheets cache, which Inventory and every gx-api
+    // fallback still read. Through the switch it would quietly start watching gx-api instead and the
+    // cache would lose its only alarm. (gx-api checks itself against the same cache every morning.)
     var cacheNet = {};
     try {
-      (GXCore.getSalesDaily('', dateStr, dateStr) || []).forEach(function(r) {
+      (coreSalesDaily_('', dateStr, dateStr) || []).forEach(function(r) {
         var slug = id2slug[String(r.store)] || String(r.store);
         cacheNet[slug] = (cacheNet[slug] || 0) + Number(r.net || 0);
       });
