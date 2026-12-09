@@ -168,7 +168,7 @@ function dailyNetForRanges_(ranges) {
   var id2slug = gxStoreIdToAppSlug_();
   var netBySlug = {};
   STORES.forEach(function(s) { netBySlug[s.slug] = {}; });
-  (GXCore.getSalesDaily('', spanFrom, spanTo) || []).forEach(function(row) {
+  (settledSalesRows_('', spanFrom, spanTo) || []).forEach(function(row) {   // Sheets or gx-api: see settledSalesRows_
     var slug = id2slug[String(row.store)] || String(row.store);
     if (netBySlug[slug]) netBySlug[slug][String(row.date)] = Number(row.net || 0);
   });

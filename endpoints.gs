@@ -2663,7 +2663,7 @@ function getStandings_(hardRefresh) {
     var usedCache = false;
     try {
       var id2slug = gxStoreIdToAppSlug_();
-      var rows = GXCore.getSalesDaily('', ppStartStr, yestStr) || [];
+      var rows = settledSalesRows_('', ppStartStr, yestStr) || [];   // Sheets or gx-api: see settledSalesRows_
       if (rows.length) {
         rows.forEach(function(r) {
           var slug = id2slug[String(r.store)] || String(r.store);
@@ -2681,7 +2681,9 @@ function getStandings_(hardRefresh) {
     // this, "the cache is working" was unfalsifiable from outside: standings is auth-gated, the
     // fallback produces the same numbers, and the failure was a swallowed TypeError. That is exactly
     // how this branch ran zero times for its entire life without anyone noticing.
-    recordStandingsSource_(usedCache ? 'gxcore' : 'dutchie', usedCache ? rows.length : 0);
+    // 'gx-api' when the switch is on AND gx-api's answer was complete; 'gxcore' for the Sheets read
+    // (including every gx-api fallback) — so ?action=libversion shows whether the switch is biting.
+    recordStandingsSource_(usedCache ? (_settledSalesLastSource_ || 'gxcore') : 'dutchie', usedCache ? rows.length : 0);
     if (!usedCache) {   // cache down → fallback: settled days from Dutchie
       try {
         var settledRange = { fromUTC: new Date(ppStartMs).toISOString(), toUTC: new Date(todayStartMs - 1).toISOString() };

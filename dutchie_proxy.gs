@@ -721,6 +721,25 @@ function doGet(e) {
                                                        : saveDiscountSettings_(params), params.callback);
     }
 
+    // ── Settled-days data source switch — DEPLOY-SECRET gated; see settledSalesRows_ ─────────────
+    // No `set` reads it. `set=api` reads past days from gx-api (Cloudflare); `set=sheets` is the
+    // rollback, no deploy. Validated against a list with indexOf, so `constructor` and friends fail.
+    if (params.action === 'datasource') {
+      var _dsSecret = PropertiesService.getScriptProperties().getProperty('GX_DEPLOY_SECRET');
+      if (!_dsSecret) return jsonOut({ ok: false, error: 'GX_DEPLOY_SECRET is not set on this script' }, params.callback);
+      if ((params.secret || '') !== _dsSecret) return jsonOut({ ok: false, error: 'Unauthorized' }, params.callback);
+      var _dsWas = salesDataSource_();
+      if (params.set) {
+        var _dsWant = String(params.set).trim().toLowerCase();
+        if (SALES_DATA_SOURCES_.indexOf(_dsWant) === -1) {
+          return jsonOut({ ok: false, error: 'set must be one of ' + SALES_DATA_SOURCES_.join(', '), got: _dsWant }, params.callback);
+        }
+        PropertiesService.getScriptProperties().setProperty(SALES_DATA_SOURCE_PROP_, _dsWant);
+        return jsonOut({ ok: true, app: 'performance', was: _dsWas, now: salesDataSource_() }, params.callback);
+      }
+      return jsonOut({ ok: true, app: 'performance', now: _dsWas }, params.callback);
+    }
+
     // Secret-gated, read-only: can this engine read GX Core's Leaderboard roster, which every role
     // and store check now depends on (lbCoreRoster_)? COUNTS ONLY -- no names. Does a LIVE read, so
     // "the cached copy is fine" cannot hide a read that has started failing.
@@ -2087,6 +2106,138 @@ function gxStoreIdToAppSlug_() {
     });
   } catch (e) {}
   return map;
+}
+
+/* ─── SETTLED DAILY SALES: GX Core's Sheets cache, or gx-api behind a switch (2026-12-09) ──────────
+ *
+ * Every read of settled per-store daily sales goes through settledSalesRows_. Never call
+ * GXCore.getSalesDaily anywhere else; tests/gx_api_settled_test.js fails if one appears.
+ *
+ *   SALES_DATA_SOURCE unset or 'sheets'   GXCore.getSalesDaily (GX Core's Sheets cache), as always
+ *   SALES_DATA_SOURCE = 'api'             gx-api (hub api/, Cloudflare), falling back on ANY doubt
+ *
+ * Same switch name, same rules and same route as Sales' settledSalesRows_ (greencross-sales/
+ * dutchie_proxy.gs), which switched on first. Flip with ?action=datasource&set=api|sheets&secret=…
+ * — no deploy, so the rollback is one call. The property is this script's own, not Sales'.
+ *
+ * gx-api's answer is used only when it is a 200, says ok, and has a row for EVERY day asked about,
+ * for EVERY store. A short answer, a failure, an odd row or one store out of six going wrong sends
+ * the WHOLE call to GX Core. A partial month here would not error — it would read as a bad pay
+ * period on the kiosk and in the goal history, which is the worst way for this to fail.
+ *
+ * '' (all stores) fans out one request per store in ONE UrlFetchApp.fetchAll, over STORES — the
+ * live list refreshStoreRegistry_ builds from GX Core's registry each execution. When that list is
+ * only the compiled-in six (registry never answered in this execution), the api is not asked at all:
+ * there is no trusted list to check completeness against, and the Sheets read needs none.
+ *
+ * gx-api rows carry `store` = GX Core store_id, the same key GXCore.getSalesDaily rows carry and the
+ * one gxStoreIdToAppSlug_ maps from. A row naming any other store fails the whole call.
+ * ─────────────────────────────────────────────────────────────────────────────────────────────── */
+var GX_API_ = 'https://gx-api.greencross.workers.dev';
+var SALES_DATA_SOURCE_PROP_ = 'SALES_DATA_SOURCE';
+var SALES_DATA_SOURCES_ = ['sheets', 'api'];
+var GX_API_MAX_RANGE_DAYS_ = 400;   // gx-api refuses longer ranges with a 400; don't spend the fetch
+
+function salesDataSource_() {
+  var v = '';
+  try { v = String(PropertiesService.getScriptProperties().getProperty(SALES_DATA_SOURCE_PROP_) || '').trim().toLowerCase(); }
+  catch (e) { v = ''; }   // an unreadable switch is the safe default, never a failed read
+  return v === 'api' ? 'api' : 'sheets';   // anything unrecognized is the safe default
+}
+
+/** Every YYYY-MM-DD from `from` to `to` inclusive (calendar arithmetic, no time zone involved). */
+function datesInclusive_(from, to) {
+  var re = /^\d{4}-\d{2}-\d{2}$/;
+  if (!re.test(String(from)) || !re.test(String(to)) || from > to) return [];
+  var a = from.split('-').map(Number), b = to.split('-').map(Number);
+  var start = Date.UTC(a[0], a[1] - 1, a[2]), end = Date.UTC(b[0], b[1] - 1, b[2]);
+  var out = [];
+  for (var t = start; t <= end; t += 86400000) out.push(new Date(t).toISOString().slice(0, 10));
+  return out;
+}
+
+/** The Sheets path. The ONLY GXCore.getSalesDaily call in this app. */
+function coreSalesDaily_(store, from, to) {
+  return GXCore.getSalesDaily(store, from, to) || [];
+}
+
+/** gx-api's rows for `store` ('' = every store on the live list), or null on ANY doubt. */
+function apiSalesDaily_(store, from, to) {
+  var days = datesInclusive_(from, to);
+  if (!days.length || days.length > GX_API_MAX_RANGE_DAYS_) return null;
+
+  var ids;
+  if (store) {
+    var hit = STORES.filter(function (s) { return s.storeId === store || s.slug === store; })[0];
+    if (!hit) return null;                       // a label we cannot pin to one store_id: no completeness check
+    ids = [hit.storeId];
+  } else {
+    if (_storeRegistrySource_ === 'known') return null;   // no list from Core this execution
+    ids = STORES.map(function (s) { return String(s.storeId || ''); });
+    if (!ids.length || ids.some(function (id) { return !id; })) return null;
+  }
+
+  var secret = PropertiesService.getScriptProperties().getProperty('GX_DEPLOY_SECRET');
+  if (!secret) return null;
+  var reqs = ids.map(function (id) {
+    return {
+      url: GX_API_ + '/v1/sales/daily?store=' + encodeURIComponent(id)
+         + '&from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to),
+      headers: { 'x-gx-secret': secret },        // never in the URL
+      muteHttpExceptions: true,
+    };
+  });
+
+  var resps;
+  try { resps = UrlFetchApp.fetchAll(reqs); }
+  catch (e) { Logger.log('[salesDaily] gx-api fetch failed, using GX Core: ' + scrubSecrets_((e && e.message) || e)); return null; }
+  if (!resps || resps.length !== ids.length) return null;
+
+  var out = [];
+  for (var i = 0; i < ids.length; i++) {
+    var why = apiStoreRowsProblem_(resps[i], ids[i], days);
+    if (why) { Logger.log('[salesDaily] gx-api ' + ids[i] + ' ' + from + '..' + to + ': ' + why + ' — using GX Core'); return null; }
+    out = out.concat(JSON.parse(resps[i].getContentText()).rows);
+  }
+  return out;
+}
+
+/** '' when one store's gx-api answer is complete and usable; otherwise why not. */
+function apiStoreRowsProblem_(resp, id, days) {
+  var code;
+  try { code = resp.getResponseCode(); } catch (e) { return 'no response'; }
+  if (code !== 200) return 'http_' + code;
+  var body;
+  try { body = JSON.parse(resp.getContentText() || 'null'); } catch (e) { return 'unparseable'; }
+  if (!body || body.ok !== true || !Array.isArray(body.rows)) return 'not ok';
+  var want = Object.create(null);
+  days.forEach(function (d) { want[d] = true; });
+  var seen = Object.create(null), n = 0;
+  for (var j = 0; j < body.rows.length; j++) {
+    var r = body.rows[j];
+    if (!r || String(r.store) !== id) return 'row for another store';
+    var d = String(r.date);
+    if (!want[d]) return 'row outside the range';
+    if (!seen[d]) { seen[d] = true; n++; }
+  }
+  if (n < days.length) return 'short: ' + n + ' of ' + days.length + ' days';
+  return '';
+}
+
+/** Which source answered the most recent settledSalesRows_ call this execution: 'gx-api' | 'gxcore'. */
+var _settledSalesLastSource_ = '';
+
+/** Settled daily sales rows, GXCore.getSalesDaily's shape. `store` '' = all stores. */
+function settledSalesRows_(store, from, to) {
+  _settledSalesLastSource_ = '';
+  if (salesDataSource_() === 'api') {
+    var rows = null;
+    try { rows = apiSalesDaily_(store, from, to); } catch (e) { rows = null; }
+    if (rows) { _settledSalesLastSource_ = 'gx-api'; return rows; }
+  }
+  var core = coreSalesDaily_(store, from, to);
+  _settledSalesLastSource_ = 'gxcore';
+  return core;
 }
 
 /**

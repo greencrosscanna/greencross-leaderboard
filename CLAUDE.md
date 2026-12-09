@@ -406,6 +406,22 @@ the real kiosk was fine the whole time.
 
 Hist: "The kiosk's figures COUNT UP".
 
+## Past days from gx-api — a switch, shipped OFF (2026-12-09)
+
+- Every settled daily-sales read goes through **`settledSalesRows_`** (`dutchie_proxy.gs`). Never call
+  `GXCore.getSalesDaily` anywhere else; `tests/gx_api_settled_test.js` fails if one appears. Script
+  Property **`SALES_DATA_SOURCE`**: unset/`sheets` = GX Core's Sheets cache; `api` = gx-api (hub `api/`).
+  Same name and rules as Sales', but this script's own property.
+- **The fallback is the point.** gx-api's answer is used only when EVERY store's request is a 200, ok,
+  and has a row for every day asked, each row naming that store. One store wrong out of six → the WHOLE
+  call goes to GX Core. Never a short month on the kiosk or in the goal history.
+- `''` (all stores) fans out one request per store over `STORES` in one `UrlFetchApp.fetchAll`. If the
+  registry never answered this execution (`_storeRegistrySource_ === 'known'`), gx-api is not asked.
+- **The EOD tripwire stays on Sheets** (`coreSalesDaily_`, not the switch): it exists to watch GX Core's
+  cache, which Inventory and every fallback still read.
+- Flip: `?action=datasource&set=api|sheets&secret=<GX_DEPLOY_SECRET>` (no `set` reads). No deploy;
+  `sheets` is the rollback. `?action=libversion`'s standings source reads `gx-api` when it is biting.
+
 ## Sync with the brain — run `/gxbrain` (or say "brain sync")
 
 This app is on the shared brain. **`/gxbrain`** loads the shared rules and reconciles this chat with GX Core
