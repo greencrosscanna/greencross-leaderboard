@@ -2152,7 +2152,11 @@ function datesInclusive_(from, to) {
   var a = from.split('-').map(Number), b = to.split('-').map(Number);
   var start = Date.UTC(a[0], a[1] - 1, a[2]), end = Date.UTC(b[0], b[1] - 1, b[2]);
   var out = [];
-  for (var t = start; t <= end; t += 86400000) out.push(new Date(t).toISOString().slice(0, 10));
+  var p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+  for (var t = start; t <= end; t += 86400000) {
+    var d = new Date(t);   // a UTC midnight built from the date's own parts: read it back in UTC, no zone
+    out.push(d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate()));
+  }
   return out;
 }
 
