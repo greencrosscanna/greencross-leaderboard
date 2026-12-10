@@ -36,7 +36,7 @@ const IDS = CORE.map((s) => s.store_id);
 const FROM = '2026-11-01', TO = '2026-11-03';
 const DAYS = ['2026-11-01', '2026-11-02', '2026-11-03'];
 
-let props, fetches, coreCalls, respond, storesThrow;
+let props, fetches, coreCalls, respond, storesThrow, cache = {}, cacheThrows = false;
 
 function apiRows(id, days, net) { return days.map((d) => ({ date: d, store: id, net: net, gross: net + 10 })); }
 function resp(code, body) {
@@ -45,7 +45,7 @@ function resp(code, body) {
 const CORE_ROWS = [{ date: FROM, store: 'bend', net: 1 }];
 
 function build() {
-  fetches = []; coreCalls = [];
+  fetches = []; coreCalls = []; cache = {}; cacheThrows = false;
   return H.load(['dutchie_proxy.gs', 'dutchie_fetch.gs', 'endpoints.gs', 'goals.gs', 'gx_roster.gs', 'auth.gs', 'discounts.gs', 'snapshot.gs'], {
     extraExports: 'lastSource: function () { return _settledSalesLastSource_; }',
     stubs: {
@@ -58,6 +58,13 @@ function build() {
         return {
           getProperty: function (k) { return Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null; },
           setProperty: function (k, v) { props[k] = String(v); return this; },
+        };
+      } },
+      CacheService: { getScriptCache: function () {
+        return {
+          get: function (k) { if (cacheThrows) throw new Error('cache down'); return Object.prototype.hasOwnProperty.call(cache, k) ? cache[k] : null; },
+          put: function (k, v) { if (cacheThrows) throw new Error('cache down'); cache[k] = v; },
+          remove: function (k) { delete cache[k]; },
         };
       } },
       UrlFetchApp: {
@@ -250,6 +257,42 @@ H.run('gx_api_settled', {
     _eq_('both answered by GX Core', coreCalls.length, 2);
   },
 
+  // §6 — gx-api and the Sheets cache are penny-identical, so the numbers cannot show which answered;
+  // the datasource route reports the last read's source and, on a fallback, why.
+  routeReportsLastSource: function () {
+    const lastOf = (A) => JSON.parse(A.doGet({ parameter: { action: 'datasource', secret: SECRET } }).body).last;
+    let A = fresh('api');
+    A.settledSalesRows_('', FROM, TO);
+    let l = lastOf(A);
+    _eq_('clean api read → gx-api, no reason', [l && l.source, l && l.why, l && l.store, l && l.from, l && l.to], ['gx-api', '', '', FROM, TO]);
+    _ok_('stamped with an instant', !!(l && /^\d{4}-\d{2}-\d{2}T/.test(l.at)));
+
+    A = fresh('api');
+    respond = (reqs) => reqs.map(function (r) {
+      return storeOf(r) === 'river-rd' ? resp(503, '') : resp(200, { ok: true, rows: apiRows(storeOf(r), DAYS, 1) });
+    });
+    A.settledSalesRows_('', FROM, TO);
+    l = lastOf(A);
+    _eq_('one store failing → gxcore, naming the store and why', [l && l.source, l && l.why], ['gxcore', 'river-rd: http_503']);
+
+    A = fresh('api');
+    delete props.GX_DEPLOY_SECRET;
+    A.settledSalesRows_('', FROM, TO);
+    props.GX_DEPLOY_SECRET = SECRET;
+    l = lastOf(A);
+    _eq_('no secret → gxcore, says so', [l && l.source, l && l.why], ['gxcore', 'no GX_DEPLOY_SECRET']);
+
+    A = fresh('sheets');
+    A.settledSalesRows_('', FROM, TO);
+    l = lastOf(A);
+    _eq_('switch off → gxcore, switch off', [l && l.source, l && l.why], ['gxcore', 'switch off']);
+
+    A = fresh('api');
+    cacheThrows = true;
+    _eq_('a cache failure never fails the read', A.settledSalesRows_('', FROM, TO).length, 18);
+    _eq_('…and the route still answers, last null', lastOf(A), null);
+  },
+
   datesInclusiveAcrossDst: function () {
     const A = fresh();
     _eq_('a DST change does not drop or double a day', A.datesInclusive_('2026-11-01', '2026-11-02'), ['2026-11-01', '2026-11-02']);
@@ -264,7 +307,7 @@ H.run('gx_api_settled', {
     _eq_('no secret → refused', call({}).ok, false);
     _eq_('wrong secret → refused', call({ secret: 'nope', set: 'api' }).ok, false);
     _ok_('…and nothing written', !('SALES_DATA_SOURCE' in props));
-    _eq_('read with no set', call({ secret: SECRET }), { ok: true, app: 'performance', now: 'sheets' });
+    _eq_('read with no set (nothing read yet: last is null)', call({ secret: SECRET }), { ok: true, app: 'performance', now: 'sheets', last: null });
     _eq_('set=api', call({ secret: SECRET, set: 'api' }), { ok: true, app: 'performance', was: 'sheets', now: 'api' });
     _eq_('property written', props.SALES_DATA_SOURCE, 'api');
     ['constructor', '__proto__', 'toString', 'live', ''].forEach(function (bad) {

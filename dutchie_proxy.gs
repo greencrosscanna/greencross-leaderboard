@@ -737,7 +737,7 @@ function doGet(e) {
         PropertiesService.getScriptProperties().setProperty(SALES_DATA_SOURCE_PROP_, _dsWant);
         return jsonOut({ ok: true, app: 'performance', was: _dsWas, now: salesDataSource_() }, params.callback);
       }
-      return jsonOut({ ok: true, app: 'performance', now: _dsWas }, params.callback);
+      return jsonOut({ ok: true, app: 'performance', now: _dsWas, last: lastSettledSource_() }, params.callback);
     }
 
     // Secret-gated, read-only: can this engine read GX Core's Leaderboard roster, which every role
@@ -2165,24 +2165,28 @@ function coreSalesDaily_(store, from, to) {
   return GXCore.getSalesDaily(store, from, to) || [];
 }
 
-/** gx-api's rows for `store` ('' = every store on the live list), or null on ANY doubt. */
+/** Why the most recent apiSalesDaily_ call returned null ('' when it answered). */
+var _settledApiWhy_ = '';
+
+/** gx-api's rows for `store` ('' = every store on the live list), or null on ANY doubt (reason in _settledApiWhy_). */
 function apiSalesDaily_(store, from, to) {
+  _settledApiWhy_ = '';
   var days = datesInclusive_(from, to);
-  if (!days.length || days.length > GX_API_MAX_RANGE_DAYS_) return null;
+  if (!days.length || days.length > GX_API_MAX_RANGE_DAYS_) { _settledApiWhy_ = 'bad range'; return null; }
 
   var ids;
   if (store) {
     var hit = STORES.filter(function (s) { return s.storeId === store || s.slug === store; })[0];
-    if (!hit) return null;                       // a label we cannot pin to one store_id: no completeness check
+    if (!hit) { _settledApiWhy_ = 'unknown store'; return null; }   // cannot pin to one store_id: no completeness check
     ids = [hit.storeId];
   } else {
-    if (_storeRegistrySource_ === 'known') return null;   // no list from Core this execution
+    if (_storeRegistrySource_ === 'known') { _settledApiWhy_ = 'no store list from Core'; return null; }
     ids = STORES.map(function (s) { return String(s.storeId || ''); });
-    if (!ids.length || ids.some(function (id) { return !id; })) return null;
+    if (!ids.length || ids.some(function (id) { return !id; })) { _settledApiWhy_ = 'store list incomplete'; return null; }
   }
 
   var secret = PropertiesService.getScriptProperties().getProperty('GX_DEPLOY_SECRET');
-  if (!secret) return null;
+  if (!secret) { _settledApiWhy_ = 'no GX_DEPLOY_SECRET'; return null; }
   var reqs = ids.map(function (id) {
     return {
       url: GX_API_ + '/v1/sales/daily?store=' + encodeURIComponent(id)
@@ -2194,13 +2198,13 @@ function apiSalesDaily_(store, from, to) {
 
   var resps;
   try { resps = UrlFetchApp.fetchAll(reqs); }
-  catch (e) { Logger.log('[salesDaily] gx-api fetch failed, using GX Core: ' + scrubSecrets_((e && e.message) || e)); return null; }
-  if (!resps || resps.length !== ids.length) return null;
+  catch (e) { Logger.log('[salesDaily] gx-api fetch failed, using GX Core: ' + scrubSecrets_((e && e.message) || e)); _settledApiWhy_ = 'fetch failed'; return null; }
+  if (!resps || resps.length !== ids.length) { _settledApiWhy_ = 'missing responses'; return null; }
 
   var out = [];
   for (var i = 0; i < ids.length; i++) {
     var why = apiStoreRowsProblem_(resps[i], ids[i], days);
-    if (why) { Logger.log('[salesDaily] gx-api ' + ids[i] + ' ' + from + '..' + to + ': ' + why + ' — using GX Core'); return null; }
+    if (why) { Logger.log('[salesDaily] gx-api ' + ids[i] + ' ' + from + '..' + to + ': ' + why + ' — using GX Core'); _settledApiWhy_ = ids[i] + ': ' + why; return null; }
     out = out.concat(JSON.parse(resps[i].getContentText()).rows);
   }
   return out;
@@ -2231,16 +2235,37 @@ function apiStoreRowsProblem_(resp, id, days) {
 /** Which source answered the most recent settledSalesRows_ call this execution: 'gx-api' | 'gxcore'. */
 var _settledSalesLastSource_ = '';
 
+/** Which source answered the most recent settled read, kept 6 h across executions so the datasource
+ *  route can say whether the switch is actually biting — standings only recompute on a manager view,
+ *  but goals and every other caller record here too. gx-api and the Sheets cache are penny-identical,
+ *  so the NUMBERS cannot show a fallback that has become permanent; this can.
+ *  Best effort: a cache failure must never fail the read it describes. */
+var SETTLED_LAST_KEY_ = 'gx_settled_last_v1';
+function recordSettledSource_(source, store, from, to, why) {
+  try {
+    CacheService.getScriptCache().put(SETTLED_LAST_KEY_, JSON.stringify({
+      source: source, store: String(store || ''), from: from, to: to, why: why || '',
+      at: new Date().toISOString(),   // an instant, not a calendar day: UTC is right here
+    }), 21600);
+  } catch (e) { /* best effort */ }
+}
+function lastSettledSource_() {
+  try { return JSON.parse(CacheService.getScriptCache().get(SETTLED_LAST_KEY_) || 'null'); }
+  catch (e) { return null; }
+}
+
 /** Settled daily sales rows, GXCore.getSalesDaily's shape. `store` '' = all stores. */
 function settledSalesRows_(store, from, to) {
   _settledSalesLastSource_ = '';
+  var why = 'switch off';
   if (salesDataSource_() === 'api') {
     var rows = null;
-    try { rows = apiSalesDaily_(store, from, to); } catch (e) { rows = null; }
-    if (rows) { _settledSalesLastSource_ = 'gx-api'; return rows; }
+    try { rows = apiSalesDaily_(store, from, to); why = _settledApiWhy_; } catch (e) { rows = null; why = 'threw'; }
+    if (rows) { _settledSalesLastSource_ = 'gx-api'; recordSettledSource_('gx-api', store, from, to, ''); return rows; }
   }
   var core = coreSalesDaily_(store, from, to);
   _settledSalesLastSource_ = 'gxcore';
+  recordSettledSource_('gxcore', store, from, to, why);
   return core;
 }
 
